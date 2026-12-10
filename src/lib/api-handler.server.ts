@@ -39,6 +39,7 @@ import {
 import { uploadToCloudinary, deleteFromCloudinary } from "./cloudinary.server.js";
 import { hashPassword, verifyPassword } from "./crypto.server.js";
 import { sendSubmissionEmail, sendChatNotificationEmail } from "./email-service.server.js";
+import { enforceAccessControl } from "./access-control.server.js";
 
 const DEFAULT_ADMIN = {
   id: "admin-1",
@@ -672,7 +673,8 @@ export async function handleNodeApiRequest(req: any, res: any) {
     body: body && body.length > 0 ? body : undefined
   });
 
-  const webRes = await handleApiRequest(webReq);
+  const blockedRes = enforceAccessControl(webReq);
+  const webRes = blockedRes ?? (await handleApiRequest(webReq));
   if (webRes) {
     res.statusCode = webRes.status;
     webRes.headers.forEach((val, key) => {

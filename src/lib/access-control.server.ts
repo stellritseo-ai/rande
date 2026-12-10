@@ -1,0 +1,447 @@
+/**
+ * Server-side Geo-Blocking (USA & Nepal only) and Unwanted Bot / Scanner Protection.
+ *
+ * Reads geolocation headers injected by edge networks:
+ *  - Vercel:     x-vercel-ip-country
+ *  - Cloudflare: cf-ipcountry (and request.cf.country)
+ *  - CloudFront: cloudfront-viewer-country
+ */
+
+export const ALLOWED_COUNTRIES = new Set(["US", "NP"]);
+
+const GEO_HEADERS = [
+  "x-vercel-ip-country",
+  "cf-ipcountry",
+  "cloudfront-viewer-country",
+] as const;
+
+// Legitimate search engines & social link previewers (never blocked by bot heuristics).
+// Note: Geo-blocking still applies so spoofing User-Agent cannot bypass country restrictions.
+const ALLOWED_BOT_PATTERNS: RegExp[] = [
+  /googlebot/i,
+  /google-inspectiontool/i,
+  /adsbot-google/i,
+  /mediapartners-google/i,
+  /apis-google/i,
+  /storebot-google/i,
+  /bingbot/i,
+  /msnbot/i,
+  /adidxbot/i,
+  /duckduckbot/i,
+  /yahoo!\s*slurp/i,
+  /applebot(?!-extended)/i,
+  /facebookexternalhit/i,
+  /twitterbot/i,
+  /linkedinbot/i,
+  /whatsapp/i,
+  /slackbot/i,
+  /discordbot/i,
+  /vercel-screenshot/i,
+];
+
+// Explicit blocklist of unwanted AI scrapers, SEO crawlers, vulnerability scanners, and HTTP automation tools.
+const BLOCKED_BOT_PATTERNS: RegExp[] = [
+  // AI training & scraping crawlers
+  /gptbot/i,
+  /chatgpt-user/i,
+  /oai-searchbot/i,
+  /ccbot/i,
+  /claudebot/i,
+  /claude-web/i,
+  /anthropic-ai/i,
+  /google-extended/i,
+  /applebot-extended/i,
+  /bytespider/i,
+  /bytedance/i,
+  /amazonbot/i,
+  /meta-externalagent/i,
+  /meta-externalfetcher/i,
+  /facebookbot/i,
+  /perplexitybot/i,
+  /perplexity-user/i,
+  /diffbot/i,
+  /omgilibot/i,
+  /omgili/i,
+  /youbot/i,
+  /cohere-ai/i,
+  /cohere-training-data-crawler/i,
+  /ai2bot/i,
+  /timpibot/i,
+  /webz\.io/i,
+  /img2dataset/i,
+  /kangaroo bot/i,
+  /pangubot/i,
+  /friendlycrawler/i,
+  /icc-crawler/i,
+  /deepseekbot/i,
+  /mistralai-user/i,
+
+  // Aggressive SEO, backlink, & foreign scrapers
+  /ahrefsbot/i,
+  /ahrefssiteaudit/i,
+  /semrushbot/i,
+  /mj12bot/i,
+  /dotbot/i,
+  /blexbot/i,
+  /petalbot/i,
+  /dataforseobot/i,
+  /seznambot/i,
+  /yandex/i,
+  /baiduspider/i,
+  /sogou/i,
+  /360spider/i,
+  /zoominfobot/i,
+  /barkrowler/i,
+  /serpstatbot/i,
+  /linkpadbot/i,
+  /megaindex/i,
+  /aspiegelbot/i,
+  /criteobot/i,
+  /mauibot/i,
+  /rogerbot/i,
+  /exabot/i,
+  /turnitinbot/i,
+  /siteauditbot/i,
+  /serankingbacklinksbot/i,
+  /keys-so-bot/i,
+  /sentione/i,
+  /babbar/i,
+  /mail\.ru_bot/i,
+  /qwantify/i,
+  /seokicks/i,
+  /surdotlybot/i,
+  /sistrix/i,
+  /screaming frog/i,
+
+  // Vulnerability scanners & exploit tools
+  /censys/i,
+  /shodan/i,
+  /zgrab/i,
+  /masscan/i,
+  /nmap/i,
+  /nikto/i,
+  /sqlmap/i,
+  /wpscan/i,
+  /acunetix/i,
+  /nessus/i,
+  /openvas/i,
+  /nuclei/i,
+  /gobuster/i,
+  /dirbuster/i,
+  /ffuf/i,
+  /wfuzz/i,
+  /hydra/i,
+  /metasploit/i,
+  /burpsuite/i,
+  /havij/i,
+  /netsparker/i,
+  /appscan/i,
+  /w3af/i,
+  /arachni/i,
+  /skipfish/i,
+  /feroxbuster/i,
+
+  // Automated HTTP libraries, headless scrapers, & site rippers
+  /scrapy/i,
+  /python-requests/i,
+  /python-urllib/i,
+  /\bpython\//i,
+  /aiohttp/i,
+  /\bhttpx\b/i,
+  /go-http-client/i,
+  /\bjava\//i,
+  /apache-httpclient/i,
+  /okhttp/i,
+  /libwww-perl/i,
+  /lwp-trivial/i,
+  /\bwget\b/i,
+  /\bcurl\//i,
+  /httpie/i,
+  /\baxios\//i,
+  /node-fetch/i,
+  /\bundici\b/i,
+  /\bgot\//i,
+  /guzzlehttp/i,
+  /mechanize/i,
+  /phantomjs/i,
+  /headlesschrome/i,
+  /puppeteer/i,
+  /playwright/i,
+  /selenium/i,
+  /webdriver/i,
+  /httrack/i,
+  /webcopier/i,
+  /offline explorer/i,
+  /teleport/i,
+  /emailcollector/i,
+  /emailsiphon/i,
+  /webstripper/i,
+  /ltx71/i,
+  /\bcolly\b/i,
+];
+
+// Generic catch-all for unidentified automated agents not in ALLOWED_BOT_PATTERNS
+const GENERIC_BOT_PATTERN =
+  /(?:(?<!cu)bot(?=\/|[\s;),_-]|$)|crawler|spider|scraper|fetcher|archiver|indexer|scanner|\bprobe\b|\bharvest(?:er)?\b|\bgrabber\b)/i;
+
+// Common automated vulnerability / exploit scanner paths
+const BLOCKED_PATH_PATTERNS: RegExp[] = [
+  /^\/wp-(admin|login|content|includes|json)/i,
+  /^\/xmlrpc\.php/i,
+  /^\/(\.env|\.git|\.svn|\.hg|\.htaccess|\.htpasswd|\.aws|\.docker)/i,
+  /^\/(phpmyadmin|pma|myadmin|adminer|cgi-bin|actuator|solr)\b/i,
+  /^\/vendor\/phpunit/i,
+  /\.(php|asp|aspx|jsp|cgi|sql|bak|env)$/i,
+];
+
+type RequestWithCf = Request & {
+  cf?: {
+    country?: string;
+  };
+};
+
+function getClientCountry(request: Request): string | null {
+  for (const header of GEO_HEADERS) {
+    const val = request.headers.get(header)?.trim().toUpperCase();
+    if (val) return val;
+  }
+
+  const cfCountry = (request as RequestWithCf).cf?.country?.trim().toUpperCase();
+  if (cfCountry) return cfCountry;
+
+  return null;
+}
+
+function isLocalHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower === "localhost" ||
+    lower === "127.0.0.1" ||
+    lower === "::1" ||
+    lower === "[::1]" ||
+    lower === "0.0.0.0" ||
+    lower.endsWith(".local")
+  );
+}
+
+function isProductionRuntime(): boolean {
+  return (
+    typeof process !== "undefined" &&
+    (process.env?.VERCEL === "1" || process.env?.NODE_ENV === "production")
+  );
+}
+
+export function isBlockedScannerPath(pathname: string): boolean {
+  return BLOCKED_PATH_PATTERNS.some((pattern) => pattern.test(pathname));
+}
+
+export function isUnwantedBot(userAgent: string | null): boolean {
+  const ua = (userAgent ?? "").trim();
+
+  // Block missing or suspiciously short User-Agent headers
+  if (ua.length < 5) {
+    return true;
+  }
+
+  // Always check explicit blocklist first (so e.g. Applebot-Extended or Google-Extended are blocked)
+  if (BLOCKED_BOT_PATTERNS.some((pattern) => pattern.test(ua))) {
+    return true;
+  }
+
+  // Permit known legitimate search engines and social preview bots
+  if (ALLOWED_BOT_PATTERNS.some((pattern) => pattern.test(ua))) {
+    return false;
+  }
+
+  // Block any other unidentified bot/crawler/scraper/scanner
+  if (GENERIC_BOT_PATTERN.test(ua)) {
+    return true;
+  }
+
+  return false;
+}
+
+function renderBlockedHtml(reason: "geo" | "bot", country?: string | null): string {
+  const isGeo = reason === "geo";
+  const title = isGeo ? "Access Restricted" : "Automated Access Blocked";
+  const heading = isGeo
+    ? "Service Unavailable in Your Region"
+    : "Access Denied";
+  const message = isGeo
+    ? "R&amp;E Electrical Contractor Corp's website is currently accessible only from the United States and Nepal. If you are located in the US or Nepal and using a VPN or proxy, please disable it and refresh."
+    : "Automated scraping, scanning, or unauthorized bot traffic is not permitted on this website.";
+  const safeCountry =
+    country && /^[A-Z]{2}$/.test(country) && country !== "XX" && country !== "T1"
+      ? country
+      : null;
+  const badge = isGeo
+    ? `Region Restricted${safeCountry ? ` (${safeCountry})` : ""}`
+    : "Security Policy";
+
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>${title} | R&amp;E Electrical Contractor Corp</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <style>
+      body {
+        font: 15px/1.6 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: #0f172a;
+        color: #f8fafc;
+        display: grid;
+        place-items: center;
+        min-height: 100vh;
+        margin: 0;
+        padding: 1.5rem;
+      }
+      .card {
+        max-width: 32rem;
+        width: 100%;
+        text-align: center;
+        padding: 2.25rem 2rem;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 1.25rem;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.4);
+      }
+      .badge {
+        display: inline-block;
+        padding: 0.3rem 0.75rem;
+        border-radius: 9999px;
+        background: rgba(255, 107, 0, 0.14);
+        border: 1px solid rgba(255, 107, 0, 0.35);
+        color: #ff8533;
+        font-size: 0.72rem;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        margin-bottom: 1rem;
+      }
+      h1 {
+        font-size: 1.5rem;
+        font-weight: 800;
+        margin: 0 0 0.75rem;
+        letter-spacing: -0.02em;
+      }
+      p {
+        color: #94a3b8;
+        margin: 0 0 1.5rem;
+        font-size: 0.95rem;
+      }
+      .contact {
+        padding-top: 1.25rem;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        font-size: 0.85rem;
+        color: #cbd5e1;
+      }
+      .contact a {
+        color: #ff8533;
+        font-weight: 700;
+        text-decoration: none;
+      }
+      .contact a:hover {
+        text-decoration: underline;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="badge">${badge}</div>
+      <h1>${heading}</h1>
+      <p>${message}</p>
+      <div class="contact">
+        Need assistance? Call <a href="tel:+17863075933">(786) 307-5933</a>
+      </div>
+    </main>
+  </body>
+</html>`;
+}
+
+function buildBlockedResponse(
+  request: Request,
+  reason: "geo" | "bot",
+  country?: string | null,
+): Response {
+  const url = new URL(request.url);
+  const accept = request.headers.get("accept") ?? "";
+  const wantsJson =
+    url.pathname.startsWith("/api/") ||
+    (accept.includes("application/json") && !accept.includes("text/html"));
+
+  const baseHeaders: Record<string, string> = {
+    "cache-control": "private, no-store, no-cache, must-revalidate",
+    "x-robots-tag": "noindex, nofollow",
+    vary: "User-Agent, x-vercel-ip-country, cf-ipcountry",
+  };
+
+  if (wantsJson) {
+    return new Response(
+      JSON.stringify({
+        error: "Forbidden",
+        reason:
+          reason === "geo"
+            ? "Access is restricted to the United States and Nepal."
+            : "Unwanted automated traffic is not permitted.",
+      }),
+      {
+        status: 403,
+        headers: {
+          ...baseHeaders,
+          "content-type": "application/json; charset=utf-8",
+        },
+      },
+    );
+  }
+
+  return new Response(renderBlockedHtml(reason, country), {
+    status: 403,
+    headers: {
+      ...baseHeaders,
+      "content-type": "text/html; charset=utf-8",
+    },
+  });
+}
+
+/**
+ * Evaluates an incoming Request against scanner-path, unwanted-bot, and geo rules.
+ * Returns a 403 Response if blocked, or `null` if the request is allowed.
+ */
+export function enforceAccessControl(request: Request): Response | null {
+  const url = new URL(request.url);
+  const pathname = url.pathname;
+
+  // Allow robots.txt so polite bots can read our disallow rules
+  if (pathname === "/robots.txt") {
+    return null;
+  }
+
+  // 1. Block known exploit / vulnerability scanner paths immediately
+  if (isBlockedScannerPath(pathname)) {
+    return buildBlockedResponse(request, "bot");
+  }
+
+  // 2. Block unwanted bots, scrapers, scanners, and empty User-Agents
+  const userAgent = request.headers.get("user-agent");
+  if (isUnwantedBot(userAgent)) {
+    return buildBlockedResponse(request, "bot");
+  }
+
+  // 3. Enforce Country Allowlist: ONLY USA (US) and Nepal (NP)
+  const country = getClientCountry(request);
+  if (country) {
+    if (!ALLOWED_COUNTRIES.has(country)) {
+      return buildBlockedResponse(request, "geo", country);
+    }
+    return null;
+  }
+
+  // No country header present:
+  // Allow local development hosts, but fail-closed in production deployments.
+  if (!isLocalHostname(url.hostname) && isProductionRuntime()) {
+    return buildBlockedResponse(request, "geo", null);
+  }
+
+  return null;
+}

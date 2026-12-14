@@ -673,7 +673,7 @@ export async function handleNodeApiRequest(req: any, res: any) {
     body: body && body.length > 0 ? body : undefined
   });
 
-  const blockedRes = enforceAccessControl(webReq);
+  const blockedRes = await enforceAccessControl(webReq);
   const webRes = blockedRes ?? (await handleApiRequest(webReq));
   if (webRes) {
     res.statusCode = webRes.status;

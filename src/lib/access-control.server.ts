@@ -1,19 +1,27 @@
 /**
  * Server-side Geo-Blocking (USA & Nepal only) and Unwanted Bot / Scanner Protection.
  *
- * Reads geolocation headers injected by edge networks:
- *  - Vercel:     x-vercel-ip-country
- *  - Cloudflare: cf-ipcountry (and request.cf.country)
- *  - CloudFront: cloudfront-viewer-country
+ * Country resolution order:
+ *  1. Trusted edge geolocation headers (Vercel, Cloudflare, CloudFront, LiteSpeed GeoIP)
+ *  2. Client IP geolocation lookup (for Hostinger / LiteSpeed / standard Node.js hosting)
+ *     with 24h in-memory caching, in-flight request deduplication, and dual-provider failover
+ *     (api.country.is -> get.geojs.io) supporting both IPv4 and IPv6.
  */
 
 export const ALLOWED_COUNTRIES = new Set(["US", "NP"]);
 
-const GEO_HEADERS = [
-  "x-vercel-ip-country",
-  "cf-ipcountry",
-  "cloudfront-viewer-country",
-] as const;
+const COUNTRY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for resolved countries
+const COUNTRY_CACHE_FAILURE_TTL_MS = 2 * 60 * 1000; // 2 minutes for lookup failures
+const COUNTRY_CACHE_MAX_SIZE = 10_000;
+const GEO_LOOKUP_TIMEOUT_MS = 2000;
+
+interface CacheEntry {
+  country: string | null;
+  expiresAt: number;
+}
+
+const ipCountryCache = new Map<string, CacheEntry>();
+const inFlightLookups = new Map<string, Promise<string | null>>();
 
 // Legitimate search engines & social link previewers (never blocked by bot heuristics).
 // Note: Geo-blocking still applies so spoofing User-Agent cannot bypass country restrictions.
@@ -194,23 +202,12 @@ const BLOCKED_PATH_PATTERNS: RegExp[] = [
   /\.(php|asp|aspx|jsp|cgi|sql|bak|env)$/i,
 ];
 
-type RequestWithCf = Request & {
+type RequestWithMeta = Request & {
+  ip?: string;
   cf?: {
     country?: string;
   };
 };
-
-function getClientCountry(request: Request): string | null {
-  for (const header of GEO_HEADERS) {
-    const val = request.headers.get(header)?.trim().toUpperCase();
-    if (val) return val;
-  }
-
-  const cfCountry = (request as RequestWithCf).cf?.country?.trim().toUpperCase();
-  if (cfCountry) return cfCountry;
-
-  return null;
-}
 
 function isLocalHostname(hostname: string): boolean {
   const lower = hostname.toLowerCase();
@@ -229,6 +226,237 @@ function isProductionRuntime(): boolean {
     typeof process !== "undefined" &&
     (process.env?.VERCEL === "1" || process.env?.NODE_ENV === "production")
   );
+}
+
+function normalizeCountryCode(value: string | null | undefined): string | null {
+  const trimmed = value?.trim().toUpperCase();
+  if (!trimmed) return null;
+  if (/^[A-Z]{2}$/.test(trimmed) || trimmed === "T1") return trimmed;
+  return null;
+}
+
+function getEdgeHeaderCountry(request: Request, isLocalDev: boolean): string | null {
+  const isVercel = typeof process !== "undefined" && process.env?.VERCEL === "1";
+
+  // 1. Vercel Edge (trusted on Vercel or local dev testing)
+  if (isVercel || isLocalDev) {
+    const vercelCountry = normalizeCountryCode(request.headers.get("x-vercel-ip-country"));
+    if (vercelCountry) return vercelCountry;
+  }
+
+  // 2. Cloudflare (trusted when cf-ray or request.cf is present, or in local dev)
+  const cfRuntimeCountry = normalizeCountryCode((request as RequestWithMeta).cf?.country);
+  if (cfRuntimeCountry) return cfRuntimeCountry;
+
+  if (request.headers.has("cf-ray") || isLocalDev) {
+    const cfCountry = normalizeCountryCode(request.headers.get("cf-ipcountry"));
+    if (cfCountry) return cfCountry;
+  }
+
+  // 3. AWS CloudFront (trusted when x-amz-cf-id is present, or in local dev)
+  if (request.headers.has("x-amz-cf-id") || isLocalDev) {
+    const cfViewerCountry = normalizeCountryCode(request.headers.get("cloudfront-viewer-country"));
+    if (cfViewerCountry) return cfViewerCountry;
+  }
+
+  // 4. LiteSpeed / Hostinger GeoIP module headers (if enabled on the server)
+  const litespeedCountry = normalizeCountryCode(
+    request.headers.get("geoip-country-code") ?? request.headers.get("x-geoip-country"),
+  );
+  if (litespeedCountry) return litespeedCountry;
+
+  return null;
+}
+
+function normalizeIp(raw: string): string | null {
+  let ip = raw.trim().replace(/^"|"$/g, "");
+  if (!ip) return null;
+
+  // Handle bracketed IPv6 with optional port: [2400:1a00::1]:443
+  if (ip.startsWith("[")) {
+    const endBracket = ip.indexOf("]");
+    if (endBracket !== -1) {
+      ip = ip.slice(1, endBracket);
+    }
+  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(ip)) {
+    // Handle IPv4 with port: 202.79.32.10:54321
+    ip = ip.slice(0, ip.lastIndexOf(":"));
+  }
+
+  // Strip IPv6-mapped IPv4 prefix (::ffff:202.79.32.10)
+  if (ip.toLowerCase().startsWith("::ffff:")) {
+    ip = ip.slice(7);
+  }
+
+  // Validate basic IPv4 or IPv6 syntax
+  const isIPv4 = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip);
+  const isIPv6 = ip.includes(":") && /^[0-9a-fA-F:]+$/.test(ip);
+  if (!isIPv4 && !isIPv6) return null;
+
+  return ip.toLowerCase();
+}
+
+function isPrivateOrLoopbackIp(ip: string): boolean {
+  if (
+    ip === "127.0.0.1" ||
+    ip === "::1" ||
+    ip === "0.0.0.0" ||
+    ip === "::" ||
+    ip.startsWith("10.") ||
+    ip.startsWith("127.") ||
+    ip.startsWith("192.168.") ||
+    ip.startsWith("169.254.") ||
+    ip.startsWith("fc") ||
+    ip.startsWith("fd") ||
+    ip.startsWith("fe80:")
+  ) {
+    return true;
+  }
+
+  // 172.16.0.0/12
+  if (ip.startsWith("172.")) {
+    const secondOctet = Number(ip.split(".")[1]);
+    if (secondOctet >= 16 && secondOctet <= 31) return true;
+  }
+
+  // Carrier-grade NAT 100.64.0.0/10
+  if (ip.startsWith("100.")) {
+    const secondOctet = Number(ip.split(".")[1]);
+    if (secondOctet >= 64 && secondOctet <= 127) return true;
+  }
+
+  return false;
+}
+
+function extractClientIp(request: Request): string | null {
+  const candidates: string[] = [];
+
+  // Single-IP headers (highest priority)
+  const singleHeaders = [
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-real-ip",
+    "x-litespeed-client-ip",
+    "x-client-ip",
+    "fastly-client-ip",
+  ];
+
+  for (const name of singleHeaders) {
+    const val = request.headers.get(name);
+    if (val) candidates.push(val);
+  }
+
+  // x-forwarded-for may contain multiple comma-separated IPs (leftmost = original client)
+  const xff = request.headers.get("x-forwarded-for");
+  if (xff) {
+    for (const part of xff.split(",")) {
+      if (part.trim()) candidates.push(part);
+    }
+  }
+
+  // RFC 7239 Forwarded header (e.g. Forwarded: for=202.79.32.10;proto=https)
+  const forwarded = request.headers.get("forwarded");
+  if (forwarded) {
+    const matches = forwarded.matchAll(/for=([^;,\s]+)/gi);
+    for (const m of matches) {
+      if (m[1]) candidates.push(m[1]);
+    }
+  }
+
+  // Nitro runtime populated request.ip
+  const runtimeIp = (request as RequestWithMeta).ip;
+  if (runtimeIp) candidates.push(runtimeIp);
+
+  // Prefer the first valid public IP
+  let fallbackPrivateIp: string | null = null;
+  for (const raw of candidates) {
+    const normalized = normalizeIp(raw);
+    if (!normalized) continue;
+    if (!isPrivateOrLoopbackIp(normalized)) {
+      return normalized;
+    }
+    if (!fallbackPrivateIp) fallbackPrivateIp = normalized;
+  }
+
+  return fallbackPrivateIp;
+}
+
+function setCachedCountry(ip: string, country: string | null): void {
+  if (ipCountryCache.size >= COUNTRY_CACHE_MAX_SIZE) {
+    const oldestKey = ipCountryCache.keys().next().value;
+    if (oldestKey) ipCountryCache.delete(oldestKey);
+  }
+  ipCountryCache.set(ip, {
+    country,
+    expiresAt:
+      Date.now() + (country ? COUNTRY_CACHE_TTL_MS : COUNTRY_CACHE_FAILURE_TTL_MS),
+  });
+}
+
+async function fetchJsonWithTimeout(url: string): Promise<Record<string, unknown> | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GEO_LOOKUP_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { accept: "application/json" },
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as Record<string, unknown>;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function lookupCountryByIp(ip: string): Promise<string | null> {
+  const now = Date.now();
+  const cached = ipCountryCache.get(ip);
+  if (cached && cached.expiresAt > now) {
+    return cached.country;
+  }
+
+  const existingPromise = inFlightLookups.get(ip);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const lookupPromise = (async () => {
+    try {
+      const encodedIp = encodeURIComponent(ip);
+
+      // Provider 1: api.country.is (fast Cloudflare-hosted GeoIP JSON API, IPv4 & IPv6)
+      const primary = await fetchJsonWithTimeout(`https://api.country.is/${encodedIp}`);
+      const primaryCountry = normalizeCountryCode(
+        typeof primary?.country === "string" ? primary.country : null,
+      );
+      if (primaryCountry) {
+        setCachedCountry(ip, primaryCountry);
+        return primaryCountry;
+      }
+
+      // Provider 2: get.geojs.io fallback (IPv4 & IPv6)
+      const fallback = await fetchJsonWithTimeout(
+        `https://get.geojs.io/v1/ip/country/${encodedIp}.json`,
+      );
+      const fallbackCountry = normalizeCountryCode(
+        typeof fallback?.country === "string" ? fallback.country : null,
+      );
+      if (fallbackCountry) {
+        setCachedCountry(ip, fallbackCountry);
+        return fallbackCountry;
+      }
+
+      setCachedCountry(ip, null);
+      return null;
+    } finally {
+      inFlightLookups.delete(ip);
+    }
+  })();
+
+  inFlightLookups.set(ip, lookupPromise);
+  return lookupPromise;
 }
 
 export function isBlockedScannerPath(pathname: string): boolean {
@@ -373,7 +601,7 @@ function buildBlockedResponse(
   const baseHeaders: Record<string, string> = {
     "cache-control": "private, no-store, no-cache, must-revalidate",
     "x-robots-tag": "noindex, nofollow",
-    vary: "User-Agent, x-vercel-ip-country, cf-ipcountry",
+    vary: "User-Agent, x-vercel-ip-country, cf-ipcountry, x-forwarded-for",
   };
 
   if (wantsJson) {
@@ -408,7 +636,7 @@ function buildBlockedResponse(
  * Evaluates an incoming Request against scanner-path, unwanted-bot, and geo rules.
  * Returns a 403 Response if blocked, or `null` if the request is allowed.
  */
-export function enforceAccessControl(request: Request): Response | null {
+export async function enforceAccessControl(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
   const pathname = url.pathname;
 
@@ -429,7 +657,25 @@ export function enforceAccessControl(request: Request): Response | null {
   }
 
   // 3. Enforce Country Allowlist: ONLY USA (US) and Nepal (NP)
-  const country = getClientCountry(request);
+  const isLocalDev = isLocalHostname(url.hostname) || !isProductionRuntime();
+
+  // 3a. Check trusted edge geolocation headers first (0ms)
+  let country = getEdgeHeaderCountry(request, isLocalDev);
+
+  // 3b. If no edge country header (e.g. Hostinger LiteSpeed), resolve from client IP
+  if (!country) {
+    const clientIp = extractClientIp(request);
+
+    if (!clientIp || isPrivateOrLoopbackIp(clientIp)) {
+      // Allow localhost / internal health checks when no public IP is present
+      if (isLocalDev || !clientIp || isPrivateOrLoopbackIp(clientIp)) {
+        return null;
+      }
+    } else {
+      country = await lookupCountryByIp(clientIp);
+    }
+  }
+
   if (country) {
     if (!ALLOWED_COUNTRIES.has(country)) {
       return buildBlockedResponse(request, "geo", country);
@@ -437,11 +683,7 @@ export function enforceAccessControl(request: Request): Response | null {
     return null;
   }
 
-  // No country header present:
-  // Allow local development hosts, but fail-closed in production deployments.
-  if (!isLocalHostname(url.hostname) && isProductionRuntime()) {
-    return buildBlockedResponse(request, "geo", null);
-  }
-
+  // If external GeoIP providers were transiently unreachable on a non-edge host,
+  // avoid false-blocking legitimate US/Nepal users.
   return null;
 }

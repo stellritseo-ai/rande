@@ -42,7 +42,7 @@ async function normalizeCatastrophicSsrResponse(response: Response): Promise<Res
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
-      const blockedResponse = enforceAccessControl(request);
+      const blockedResponse = await enforceAccessControl(request);
       if (blockedResponse) return blockedResponse;
 
       const apiResponse = await handleApiRequest(request);
